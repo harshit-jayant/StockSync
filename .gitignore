@@ -1,0 +1,7 @@
+.streamlit/secrets.toml
+backend/.env
+backend/inventory_data.json
+backend/*.sqlite3*
+__pycache__/
+*.py[cod]
+.pytest_cache/
