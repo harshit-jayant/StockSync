@@ -103,7 +103,8 @@ def migrate_auth_schema(path=None, force_postgres=False):
                 must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
                 created_at TIMESTAMPTZ NOT NULL,
                 updated_at TIMESTAMPTZ NOT NULL,
-                last_login TIMESTAMPTZ
+                last_login TIMESTAMPTZ,
+                avatar_url TEXT
             )
             """,
             """
@@ -148,7 +149,8 @@ def migrate_auth_schema(path=None, force_postgres=False):
                     CHECK(must_change_password IN (0, 1)),
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                last_login TEXT
+                last_login TEXT,
+                avatar_url TEXT
             )
             """,
             """
@@ -182,6 +184,9 @@ def migrate_auth_schema(path=None, force_postgres=False):
         for statement in statements:
             connection.exec_driver_sql(statement)
         if postgres:
+            connection.exec_driver_sql(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT"
+            )
             for table in ("users", "login_attempts", "audit_logs"):
                 connection.exec_driver_sql(
                     "ALTER TABLE {} ENABLE ROW LEVEL SECURITY".format(table)
@@ -190,6 +195,13 @@ def migrate_auth_schema(path=None, force_postgres=False):
                 "REVOKE ALL ON TABLE users, login_attempts, audit_logs "
                 "FROM anon, authenticated, service_role"
             )
+        else:
+            columns = {
+                row["name"]
+                for row in connection.execute(text("PRAGMA table_info(users)")).mappings()
+            }
+            if "avatar_url" not in columns:
+                connection.exec_driver_sql("ALTER TABLE users ADD COLUMN avatar_url TEXT")
     with _SCHEMA_LOCK:
         _SCHEMA_READY.add(engine_key)
 
@@ -204,6 +216,7 @@ def _safe_user(row):
         "role": row["role"],
         "is_active": bool(row["is_active"]),
         "must_change_password": bool(row["must_change_password"]),
+        "avatar_url": row["avatar_url"] if "avatar_url" in row.keys() else None,
         "created_at": _display_timestamp(row["created_at"]),
         "updated_at": _display_timestamp(row["updated_at"]),
         "last_login": _display_timestamp(row["last_login"]),
@@ -437,6 +450,72 @@ def reset_employee_password(actor_id, employee_id, path=None):
             {"email": employee["email"]},
         )
     return temporary_password
+
+
+def update_profile(user_id, full_name, email, avatar_url=None, path=None):
+    clean_name = _validate_name(full_name)
+    clean_email = _validate_email(email)
+    clean_avatar = None
+    if isinstance(avatar_url, str) and avatar_url.strip():
+        candidate = avatar_url.strip()
+        if len(candidate) > 350000:
+            raise AuthenticationError("Profile photo is too large. Choose a smaller image.")
+        if not (
+            candidate.startswith("data:image/")
+            or candidate.startswith("https://")
+            or candidate.startswith("http://")
+        ):
+            raise AuthenticationError("Unsupported profile photo format.")
+        clean_avatar = candidate
+
+    now = _utc_now()
+    with _database(path) as connection:
+        current = connection.execute(
+            text("SELECT id, email, is_active FROM users WHERE id = :user_id"),
+            {"user_id": user_id},
+        ).mappings().first()
+        if current is None or not current["is_active"]:
+            raise AuthenticationError("Account is inactive or not found.")
+        try:
+            connection.execute(
+                text(
+                    """
+                    UPDATE users
+                    SET full_name = :full_name,
+                        email = :email,
+                        avatar_url = :avatar_url,
+                        updated_at = :updated_at
+                    WHERE id = :user_id
+                    """
+                ),
+                {
+                    "full_name": clean_name,
+                    "email": clean_email,
+                    "avatar_url": clean_avatar,
+                    "updated_at": _timestamp(now, connection),
+                    "user_id": user_id,
+                },
+            )
+        except IntegrityError as error:
+            if _is_unique_violation(error):
+                raise AuthenticationError(
+                    "An account with that email address already exists."
+                ) from error
+            raise
+        _insert_audit(
+            connection,
+            user_id,
+            clean_email,
+            "profile_updated",
+            "user",
+            user_id,
+            {"full_name": clean_name, "email": clean_email},
+        )
+        updated = connection.execute(
+            text("SELECT * FROM users WHERE id = :user_id"),
+            {"user_id": user_id},
+        ).mappings().first()
+    return _safe_user(updated)
 
 
 def change_password(user_id, current_password, new_password, path=None):

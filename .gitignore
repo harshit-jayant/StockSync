@@ -1,5 +1,6 @@
 .streamlit/secrets.toml
 backend/.env
+backend/.session_secret
 backend/inventory_data.json
 backend/*.sqlite3*
 __pycache__/
